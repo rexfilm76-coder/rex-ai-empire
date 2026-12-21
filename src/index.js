@@ -1,7 +1,7 @@
 
 const VERSION = "3.0.0";
 const COMPANY = "REX AI EMPIRE";
-const MODEL = "gemini-4-hydrogen";
+const MODEL = "gemini-3.7-flash";
 const SESSION_COOKIE = "rex_ceo_session";
 const SESSION_SECONDS = 28800;
 
