@@ -46,7 +46,6 @@ async function initialize(db) {
       description TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`),
-
     db.prepare(`CREATE TABLE IF NOT EXISTS ai_directors (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -56,7 +55,6 @@ async function initialize(db) {
       status TEXT DEFAULT 'inactive',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`),
-
     db.prepare(`CREATE TABLE IF NOT EXISTS tasks (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       title TEXT NOT NULL,
@@ -67,7 +65,6 @@ async function initialize(db) {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (assigned_to) REFERENCES ai_directors(id)
     )`),
-
     db.prepare(`CREATE TABLE IF NOT EXISTS approvals (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       task_id INTEGER,
@@ -75,14 +72,12 @@ async function initialize(db) {
       notes TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`),
-
     db.prepare(`CREATE TABLE IF NOT EXISTS company_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       activity TEXT NOT NULL,
       actor TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`),
-
     db.prepare(`CREATE TABLE IF NOT EXISTS finances (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       type TEXT NOT NULL,
@@ -90,7 +85,6 @@ async function initialize(db) {
       description TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`),
-
     db.prepare(`CREATE TABLE IF NOT EXISTS task_results (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       task_id INTEGER NOT NULL,
@@ -226,35 +220,29 @@ async function dashboard(db) {
     db.prepare(
       "SELECT * FROM departments ORDER BY id"
     ).all(),
-
     db.prepare(
       "SELECT * FROM ai_directors ORDER BY id"
     ).all(),
-
     db.prepare(`
       SELECT tasks.*, ai_directors.name AS director_name
       FROM tasks
       LEFT JOIN ai_directors ON tasks.assigned_to = ai_directors.id
       ORDER BY tasks.id DESC LIMIT 50
     `).all(),
-
     db.prepare(`
       SELECT task_results.*, tasks.title
       FROM task_results
       LEFT JOIN tasks ON task_results.task_id = tasks.id
       ORDER BY task_results.id DESC LIMIT 20
     `).all(),
-
     db.prepare(`
       SELECT * FROM company_logs
       ORDER BY id DESC LIMIT 30
     `).all(),
-
     db.prepare(`
       SELECT * FROM finances
       ORDER BY id DESC LIMIT 20
     `).all(),
-
     db.prepare(`
       SELECT
         COUNT(*) AS total,
@@ -695,7 +683,7 @@ button{padding:11px 15px;border:0;border-radius:8px;background:#3578ef;color:whi
 <section id="login" class="card">
 <h2>Login CEO</h2>
 <input id="password" type="password" placeholder="Password CEO">
-<button onclick="login()">Masuk</button>
+<button id="loginButton" type="button">Masuk</button>
 <div id="loginMessage"></div>
 </section>
 
@@ -797,7 +785,10 @@ function safe(value) {
 }
 
 async function login() {
-  el("loginMessage").textContent = "Memeriksa...";
+  const button = el("loginButton");
+  button.disabled = true;
+  button.textContent = "Memeriksa...";
+  el("loginMessage").textContent = "Menghubungkan ke server...";
 
   try {
     const data = await api("/api/login", {
@@ -805,16 +796,33 @@ async function login() {
       body: JSON.stringify({ password: el("password").value })
     });
 
-    if (!data.success) throw new Error(data.message);
+    if (!data.success) {
+      throw new Error(data.message || "Login gagal.");
+    }
 
+    el("loginMessage").textContent = "Login berhasil.";
     el("login").classList.add("hidden");
     el("app").classList.remove("hidden");
     await loadDashboard();
 
   } catch (error) {
-    el("loginMessage").textContent = error.message;
+    el("loginMessage").textContent =
+      error.message || "Terjadi kesalahan saat login.";
+  } finally {
+    button.disabled = false;
+    button.textContent = "Masuk";
   }
 }
+
+// Event listener login: tombol dan tombol Enter.
+document.getElementById("loginButton").addEventListener("click", login);
+
+document.getElementById("password").addEventListener("keydown", function(event) {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    login();
+  }
+});
 
 async function logout() {
   await api("/api/logout", { method: "POST", body: "{}" });
