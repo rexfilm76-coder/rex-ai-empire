@@ -441,4 +441,54 @@ export default {
         const task = await env.DB.prepare("SELECT * FROM tasks WHERE id=?").bind(id).first();
         if (!task) return json({success:false,message:"Tugas tidak ditemukan."},404);
         if (task.status!=="pending") return json({success:false,message:"Tugas ini sudah diputuskan atau sedang diproses."},409);
-        const decision = act
+        const decision = action==="approve" ? "approved" : "rejected";
+        const status = action==="approve" ? "approved" : "rejected";
+        await env.DB.prepare("UPDATE tasks SET status=? WHERE id=?").bind(status,id).run();
+        await env.DB.prepare("UPDATE approvals SET decision=?,notes=? WHERE task_id=?")
+          .bind(decision,action==="approve"?"Disetujui CEO":"Ditolak CEO",id).run();
+        await log(env.DB,"Tugas #"+id+" "+(action==="approve"?"disetujui":"ditolak")+" oleh CEO");
+        return json({success:true,message:"Keputusan berhasil disimpan."});
+      }
+
+      const runMatch = path.match(/^\/api\/tasks\/(\d+)\/run$/);
+      if (method==="POST" && runMatch) {
+        const id = Number(runMatch[1]);
+        const task = await env.DB.prepare("SELECT * FROM tasks WHERE id=?").bind(id).first();
+        if (!task) return json({success:false,message:"Tugas tidak ditemukan."},404);
+        if (!env.GEMINI_API_KEY) return json({success:false,message:"Secret GEMINI_API_KEY belum diatur."},500);
+        if (!["approved","failed","processing"].includes(task.status)) {
+          return json({success:false,message:"Tugas harus disetujui CEO sebelum dijalankan."},409);
+        }
+        const approval = await env.DB.prepare("SELECT decision FROM approvals WHERE task_id=? ORDER BY id DESC LIMIT 1").bind(id).first();
+        if (!approval || approval.decision!=="approved") {
+          return json({success:false,message:"Persetujuan CEO tidak ditemukan."},403);
+        }
+        const lock = await env.DB.prepare("UPDATE tasks SET status='processing' WHERE id=? AND status IN ('approved','failed','processing')").bind(id).run();
+        if (!lock.success) return json({success:false,message:"Tidak dapat mengunci tugas untuk diproses."},409);
+        await log(env.DB,"Gemini mulai mengerjakan tugas #"+id);
+        try {
+          const prompt =
+            "Nama perusahaan: "+COMPANY+
+            "\nJudul tugas: "+task.title+
+            "\nPrioritas: "+task.priority+
+            "\nDeskripsi tugas:\n"+task.description+
+            "\n\nBuat hasil kerja yang lengkap dan dapat ditindaklanjuti. Sertakan ringkasan, analisis, langkah praktis, risiko, dan kesimpulan bila relevan.";
+          const result = await generateWithGemini(env,prompt);
+          await env.DB.prepare("INSERT INTO task_results (task_id,provider,model,result) VALUES (?,'Gemini',?,?)")
+            .bind(id,MODEL,result).run();
+          await env.DB.prepare("UPDATE tasks SET status='completed' WHERE id=?").bind(id).run();
+          await log(env.DB,"Tugas #"+id+" berhasil diselesaikan oleh Gemini");
+          return json({success:true,message:"Tugas selesai.",task_id:id,result});
+        } catch(error) {
+          await env.DB.prepare("UPDATE tasks SET status='failed' WHERE id=?").bind(id).run();
+          await log(env.DB,"Tugas #"+id+" gagal: "+String(error.message||error).slice(0,250));
+          return json({success:false,message:String(error.message||"Pemrosesan Gemini gagal").slice(0,700)},502);
+        }
+      }
+
+      return json({success:false,message:"Endpoint tidak ditemukan."},404);
+    } catch(error) {
+      return json({success:false,message:"Kesalahan server: "+String(error.message||error).slice(0,500)},500);
+    }
+  }
+};
