@@ -1,5 +1,5 @@
 
-const VERSION = "3.1.0";
+const VERSION = "3.2.0";
 const COMPANY = "REX AI EMPIRE";
 const PRIMARY_MODEL = "gemini-3.8-flash";
 const FALLBACK_MODEL = "gemini-3.5-flash-lite";
@@ -21,39 +21,134 @@ const DIRECTORS = [
   ["Gemini", "Chief Marketing Officer", "Marketing", "Google"]
 ];
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store",
+      ...extraHeaders
     }
   });
 }
 
 function html(content) {
   return new Response(content, {
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store"
-    }
+    headers: { "Content-Type": "text/html; charset=utf-8" }
   });
 }
 
-function getCookie(request, name) {
-  const cookie = request.headers.get("Cookie") || "";
-  const item = cookie.split(";").map(x => x.trim())
-    .find(x => x.startsWith(name + "="));
-  return item ? item.substring(name.length + 1) : null;
+async function initialize(db) {
+  // Membuat tabel jika belum tersedia.
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS departments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      description TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`),
+
+    db.prepare(`CREATE TABLE IF NOT EXISTS ai_directors (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      department TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      status TEXT DEFAULT 'inactive',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`),
+
+    db.prepare(`CREATE TABLE IF NOT EXISTS tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      description TEXT,
+      assigned_to INTEGER,
+      status TEXT DEFAULT 'pending',
+      priority TEXT DEFAULT 'normal',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (assigned_to) REFERENCES ai_directors(id)
+    )`),
+
+    db.prepare(`CREATE TABLE IF NOT EXISTS approvals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER,
+      decision TEXT DEFAULT 'pending',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`),
+
+    db.prepare(`CREATE TABLE IF NOT EXISTS company_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      activity TEXT NOT NULL,
+      actor TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`),
+
+    db.prepare(`CREATE TABLE IF NOT EXISTS finances (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT NOT NULL,
+      amount REAL NOT NULL,
+      description TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`),
+
+    db.prepare(`CREATE TABLE IF NOT EXISTS task_results (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'Gemini',
+      model TEXT NOT NULL,
+      result TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (task_id) REFERENCES tasks(id)
+    )`)
+  ]);
+
+  // Pastikan indeks unik tersedia sebelum memasukkan data awal.
+  await db.batch([
+    db.prepare(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_departments_name
+      ON departments(name)
+    `),
+    db.prepare(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_directors_name
+      ON ai_directors(name)
+    `)
+  ]);
+
+  // Data awal hanya akan masuk satu kali untuk setiap nama.
+  for (const [name, description] of DEPARTMENTS) {
+    await db.prepare(`
+      INSERT OR IGNORE INTO departments (name, description)
+      VALUES (?, ?)
+    `).bind(name, description).run();
+  }
+
+  for (const [name, role, department, provider] of DIRECTORS) {
+    await db.prepare(`
+      INSERT OR IGNORE INTO ai_directors
+      (name, role, department, provider, status)
+      VALUES (?, ?, ?, ?, 'active')
+    `).bind(name, role, department, provider).run();
+  }
+}
+
+async function log(db, activity, actor = "System") {
+  await db.prepare(`
+    INSERT INTO company_logs (activity, actor)
+    VALUES (?, ?)
+  `).bind(activity, actor).run();
 }
 
 function base64url(bytes) {
   let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
 }
 
-function fromBase64url(value) {
+function decodeBase64url(value) {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
   const binary = atob(normalized);
   return Uint8Array.from(binary, c => c.charCodeAt(0));
@@ -79,18 +174,28 @@ async function sign(value, secret) {
 
 async function createSession(secret) {
   const payload = base64url(
-    new TextEncoder().encode(
-      JSON.stringify({ exp: Math.floor(Date.now() / 1000) + SESSION_SECONDS })
-    )
+    new TextEncoder().encode(JSON.stringify({
+      exp: Math.floor(Date.now() / 1000) + SESSION_SECONDS
+    }))
   );
 
-  const signature = await sign(payload, secret);
-  return payload + "." + signature;
+  return payload + "." + await sign(payload, secret);
+}
+
+function getCookie(request, name) {
+  const cookies = request.headers.get("Cookie") || "";
+  const item = cookies.split(";")
+    .map(x => x.trim())
+    .find(x => x.startsWith(name + "="));
+
+  return item ? item.slice(name.length + 1) : null;
 }
 
 async function verifySession(request, secret) {
+  if (!secret) return false;
+
   const token = getCookie(request, SESSION_COOKIE);
-  if (!token || !secret) return false;
+  if (!token) return false;
 
   const parts = token.split(".");
   if (parts.length !== 2) return false;
@@ -98,113 +203,17 @@ async function verifySession(request, secret) {
   const [payload, signature] = parts;
   const expected = await sign(payload, secret);
 
-  if (signature.length !== expected.length) return false;
-
-  let valid = false;
-  try {
-    valid = crypto.subtle.timingSafeEqual
-      ? crypto.subtle.timingSafeEqual(
-          new TextEncoder().encode(signature),
-          new TextEncoder().encode(expected)
-        )
-      : signature === expected;
-  } catch {
-    valid = signature === expected;
-  }
-
-  if (!valid) return false;
+  if (signature !== expected) return false;
 
   try {
     const data = JSON.parse(
-      new TextDecoder().decode(fromBase64url(payload))
+      new TextDecoder().decode(decodeBase64url(payload))
     );
+
     return data.exp > Math.floor(Date.now() / 1000);
   } catch {
     return false;
   }
-}
-
-async function requireCEO(request, env) {
-  return verifySession(request, env.SESSION_SECRET);
-}
-
-async function initialize(db) {
-  await db.batch([
-    db.prepare(`CREATE TABLE IF NOT EXISTS departments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE,
-      description TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS ai_directors (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE,
-      role TEXT NOT NULL,
-      department TEXT NOT NULL,
-      provider TEXT NOT NULL,
-      status TEXT DEFAULT 'inactive',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS tasks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      description TEXT,
-      assigned_to INTEGER,
-      status TEXT DEFAULT 'pending',
-      priority TEXT DEFAULT 'normal',
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (assigned_to) REFERENCES ai_directors(id)
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS approvals (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      task_id INTEGER,
-      decision TEXT DEFAULT 'pending',
-      notes TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS company_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      activity TEXT NOT NULL,
-      actor TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS finances (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      type TEXT NOT NULL,
-      amount REAL NOT NULL,
-      description TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS task_results (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      task_id INTEGER NOT NULL,
-      provider TEXT NOT NULL DEFAULT 'Gemini',
-      model TEXT NOT NULL,
-      result TEXT NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (task_id) REFERENCES tasks(id)
-    )`)
-  ]);
-
-  for (const [name, description] of DEPARTMENTS) {
-    await db.prepare(
-      "INSERT OR IGNORE INTO departments (name, description) VALUES (?, ?)"
-    ).bind(name, description).run();
-  }
-
-  for (const [name, role, department, provider] of DIRECTORS) {
-    await db.prepare(
-      `INSERT OR IGNORE INTO ai_directors
-       (name, role, department, provider, status)
-       VALUES (?, ?, ?, ?, 'active')`
-    ).bind(name, role, department, provider).run();
-  }
-}
-
-async function log(db, activity, actor = "System") {
-  await db.prepare(
-    "INSERT INTO company_logs (activity, actor) VALUES (?, ?)"
-  ).bind(activity, actor).run();
 }
 
 async function dashboard(db) {
@@ -214,40 +223,52 @@ async function dashboard(db) {
     tasks,
     results,
     logs,
-    finances
+    finances,
+    stats
   ] = await Promise.all([
-    db.prepare("SELECT * FROM departments ORDER BY id").all(),
-    db.prepare("SELECT * FROM ai_directors ORDER BY id").all(),
+    db.prepare(
+      "SELECT * FROM departments ORDER BY id"
+    ).all(),
+
+    db.prepare(
+      "SELECT * FROM ai_directors ORDER BY id"
+    ).all(),
+
     db.prepare(`
       SELECT tasks.*, ai_directors.name AS director_name
       FROM tasks
       LEFT JOIN ai_directors ON tasks.assigned_to = ai_directors.id
       ORDER BY tasks.id DESC LIMIT 50
     `).all(),
+
     db.prepare(`
       SELECT task_results.*, tasks.title
       FROM task_results
       LEFT JOIN tasks ON task_results.task_id = tasks.id
       ORDER BY task_results.id DESC LIMIT 20
     `).all(),
-    db.prepare(
-      "SELECT * FROM company_logs ORDER BY id DESC LIMIT 30"
-    ).all(),
-    db.prepare(
-      "SELECT * FROM finances ORDER BY id DESC LIMIT 20"
-    ).all()
-  ]);
 
-  const stats = await db.prepare(`
-    SELECT
-      COUNT(*) AS total,
-      SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
-      SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved,
-      SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) AS processing,
-      SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
-      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
-    FROM tasks
-  `).first();
+    db.prepare(`
+      SELECT * FROM company_logs
+      ORDER BY id DESC LIMIT 30
+    `).all(),
+
+    db.prepare(`
+      SELECT * FROM finances
+      ORDER BY id DESC LIMIT 20
+    `).all(),
+
+    db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
+        SUM(CASE WHEN status='processing' THEN 1 ELSE 0 END) AS processing,
+        SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed,
+        SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed
+      FROM tasks
+    `).first()
+  ]);
 
   return {
     company: COMPANY,
@@ -279,11 +300,10 @@ async function callGemini(env, model, prompt) {
           systemInstruction: {
             parts: [{
               text:
-                "Kamu adalah bagian dari REX AI EMPIRE. " +
-                "Berikan analisis profesional, akurat, terstruktur, " +
-                "dan praktis dalam bahasa Indonesia. " +
-                "Jangan mengarang fakta atau mengaku telah melakukan " +
-                "tindakan di dunia nyata."
+                "Kamu adalah AI profesional di REX AI EMPIRE. " +
+                "Jawab dalam bahasa Indonesia yang jelas, akurat, " +
+                "terstruktur, realistis, dan dapat ditindaklanjuti. " +
+                "Jangan mengarang fakta atau mengaku melakukan tindakan nyata."
             }]
           },
           contents: [{
@@ -305,13 +325,13 @@ async function callGemini(env, model, prompt) {
     try {
       data = JSON.parse(raw);
     } catch {
-      throw new Error("Respons Google API tidak dapat dibaca.");
+      throw new Error("Respons API Google tidak dapat dibaca.");
     }
 
     if (!response.ok) {
-      const message =
-        data?.error?.message || `Google API error ${response.status}`;
-      throw new Error(message);
+      throw new Error(
+        data?.error?.message || `Google API error ${response.status}`
+      );
     }
 
     const result = data?.candidates?.[0]?.content?.parts
@@ -319,9 +339,7 @@ async function callGemini(env, model, prompt) {
       .join("\n")
       .trim();
 
-    if (!result) {
-      throw new Error("Gemini tidak mengembalikan hasil.");
-    }
+    if (!result) throw new Error("Gemini tidak memberikan hasil.");
 
     return result;
   } finally {
@@ -334,28 +352,33 @@ async function generateWithGemini(env, prompt) {
     throw new Error("GEMINI_API_KEY belum dikonfigurasi.");
   }
 
-  let firstError;
+  let primaryError;
 
   try {
-    const result = await callGemini(env, PRIMARY_MODEL, prompt);
-    return { result, model: PRIMARY_MODEL };
+    return {
+      result: await callGemini(env, PRIMARY_MODEL, prompt),
+      model: PRIMARY_MODEL
+    };
   } catch (error) {
-    firstError = error;
+    primaryError = error;
   }
 
   try {
-    const result = await callGemini(env, FALLBACK_MODEL, prompt);
-    return { result, model: FALLBACK_MODEL };
+    return {
+      result: await callGemini(env, FALLBACK_MODEL, prompt),
+      model: FALLBACK_MODEL
+    };
   } catch (error) {
     throw new Error(
-      "Model utama gagal: " + firstError.message +
-      " | Model cadangan gagal: " + error.message
+      "Model utama: " + primaryError.message +
+      " | Model cadangan: " + error.message
     );
   }
 }
 
 async function createTask(request, env) {
   const body = await request.json();
+
   const title = String(body.title || "").trim();
   const description = String(body.description || "").trim();
   const priority = ["low", "normal", "high"].includes(body.priority)
@@ -363,9 +386,12 @@ async function createTask(request, env) {
     : "normal";
   const assignedTo = Number(body.assigned_to || 4);
 
-  if (!title) return json({ success: false, message: "Judul tugas wajib diisi." }, 400);
+  if (!title) {
+    return json({ success: false, message: "Judul tugas wajib diisi." }, 400);
+  }
+
   if (title.length > 180 || description.length > 5000) {
-    return json({ success: false, message: "Judul atau deskripsi terlalu panjang." }, 400);
+    return json({ success: false, message: "Teks terlalu panjang." }, 400);
   }
 
   const director = await env.DB.prepare(
@@ -373,15 +399,16 @@ async function createTask(request, env) {
   ).bind(assignedTo).first();
 
   if (!director) {
-    return json({ success: false, message: "Direktur AI tidak ditemukan." }, 400);
+    return json({ success: false, message: "Direktur tidak ditemukan." }, 400);
   }
 
   const result = await env.DB.prepare(`
-    INSERT INTO tasks (title, description, assigned_to, status, priority)
+    INSERT INTO tasks
+    (title, description, assigned_to, status, priority)
     VALUES (?, ?, ?, 'pending', ?)
   `).bind(title, description, assignedTo, priority).run();
 
-  await log(env.DB, `Tugas baru dibuat: ${title}`, "CEO");
+  await log(env.DB, "Tugas baru dibuat: " + title, "CEO");
 
   return json({
     success: true,
@@ -395,28 +422,22 @@ async function approveTask(env, id, decision) {
     "SELECT * FROM tasks WHERE id = ?"
   ).bind(id).first();
 
-  if (!task) return json({ success: false, message: "Tugas tidak ditemukan." }, 404);
-
-  if (decision === "approved") {
-    await env.DB.prepare(
-      "UPDATE tasks SET status = 'approved' WHERE id = ?"
-    ).bind(id).run();
-  } else {
-    await env.DB.prepare(
-      "UPDATE tasks SET status = 'rejected' WHERE id = ?"
-    ).bind(id).run();
+  if (!task) {
+    return json({ success: false, message: "Tugas tidak ditemukan." }, 404);
   }
+
+  const status = decision === "approved" ? "approved" : "rejected";
+
+  await env.DB.prepare(
+    "UPDATE tasks SET status = ? WHERE id = ?"
+  ).bind(status, id).run();
 
   await env.DB.prepare(`
     INSERT INTO approvals (task_id, decision, notes)
     VALUES (?, ?, ?)
   `).bind(id, decision, "Keputusan CEO").run();
 
-  await log(
-    env.DB,
-    `Tugas #${id} ${decision === "approved" ? "disetujui" : "ditolak"}`,
-    "CEO"
-  );
+  await log(env.DB, `Tugas #${id} ${status}`, "CEO");
 
   return json({
     success: true,
@@ -441,7 +462,7 @@ async function runTask(env, id) {
   if (!["approved", "failed", "processing"].includes(task.status)) {
     return json({
       success: false,
-      message: "Tugas harus disetujui CEO sebelum dijalankan."
+      message: "Tugas harus disetujui CEO terlebih dahulu."
     }, 400);
   }
 
@@ -455,9 +476,12 @@ async function runTask(env, id) {
     let stale = !lastStart;
 
     if (lastStart?.created_at) {
-      const startedAt = new Date(lastStart.created_at.replace(" ", "T") + "Z").getTime();
-      stale = !Number.isFinite(startedAt) ||
-        Date.now() - startedAt > 180000;
+      const started = new Date(
+        lastStart.created_at.replace(" ", "T") + "Z"
+      ).getTime();
+
+      stale = !Number.isFinite(started) ||
+        Date.now() - started > 180000;
     }
 
     if (!stale) {
@@ -467,9 +491,10 @@ async function runTask(env, id) {
       }, 409);
     }
 
-    await env.DB.prepare(
-      "UPDATE tasks SET status = 'failed' WHERE id = ? AND status = 'processing'"
-    ).bind(id).run();
+    await env.DB.prepare(`
+      UPDATE tasks SET status = 'failed'
+      WHERE id = ? AND status = 'processing'
+    `).bind(id).run();
   }
 
   const claim = await env.DB.prepare(`
@@ -481,7 +506,7 @@ async function runTask(env, id) {
   if (!claim) {
     return json({
       success: false,
-      message: "Tugas sedang dijalankan atau statusnya berubah. Muat ulang dashboard."
+      message: "Tugas sedang diproses atau statusnya berubah."
     }, 409);
   }
 
@@ -490,13 +515,13 @@ async function runTask(env, id) {
   const prompt = `
 PERUSAHAAN: ${COMPANY}
 DIREKTUR PENANGGUNG JAWAB: ${task.director_name || "Gemini"}
-JUDUL TUGAS: ${task.title}
+JUDUL: ${task.title}
 PRIORITAS: ${task.priority}
 
 DESKRIPSI:
-${task.description || "Tidak ada deskripsi tambahan."}
+${task.description || "Tidak ada deskripsi."}
 
-KERJAKAN TUGAS INI DENGAN FORMAT:
+Berikan hasil dengan struktur:
 1. Ringkasan
 2. Analisis
 3. Rekomendasi
@@ -504,8 +529,7 @@ KERJAKAN TUGAS INI DENGAN FORMAT:
 5. Risiko dan batasan
 6. Kesimpulan
 
-Berikan hasil yang realistis, jelas, dan dapat ditindaklanjuti.
-Jangan mengklaim telah melakukan tindakan nyata yang tidak dilakukan.
+Gunakan bahasa Indonesia yang profesional dan realistis.
 `;
 
   try {
@@ -534,18 +558,13 @@ Jangan mengklaim telah melakukan tindakan nyata yang tidak dilakukan.
     });
 
   } catch (error) {
-    const message = String(error.message || "Kesalahan tidak diketahui.")
-      .slice(0, 1500);
+    const message = String(error.message || error).slice(0, 1500);
 
     await env.DB.prepare(
       "UPDATE tasks SET status = 'failed' WHERE id = ?"
     ).bind(id).run();
 
-    await log(
-      env.DB,
-      `TUGAS #${id} gagal: ${message}`,
-      "Gemini"
-    );
+    await log(env.DB, `TUGAS #${id} gagal: ${message}`, "Gemini");
 
     return json({
       success: false,
@@ -559,7 +578,7 @@ const PAGE = `<!DOCTYPE html>
 <html lang="id">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>REX AI EMPIRE</title>
 <style>
 *{box-sizing:border-box}
@@ -572,11 +591,10 @@ main{max-width:1100px;margin:auto;padding:18px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px}
 .stat{font-size:25px;font-weight:bold;margin-top:8px}
 input,textarea,select{width:100%;padding:12px;margin:7px 0 12px;background:#0c1528;color:white;border:1px solid #394763;border-radius:8px}
-textarea{min-height:90px;resize:vertical}
+textarea{min-height:90px}
 button{padding:11px 15px;border:0;border-radius:8px;background:#3578ef;color:white;font-weight:bold;cursor:pointer;margin:3px}
-button.secondary{background:#34435d}
-button.danger{background:#a33b48}
-button:disabled{opacity:.5}
+.secondary{background:#34435d}
+.danger{background:#a33b48}
 .item{padding:12px 0;border-bottom:1px solid #293650}
 .result{white-space:pre-wrap;line-height:1.55;background:#0b1528;padding:12px;border-radius:8px;overflow-wrap:anywhere}
 .tag{font-size:12px;color:#a9c7ff}
@@ -589,7 +607,6 @@ button:disabled{opacity:.5}
 <h1>REX AI EMPIRE</h1>
 <small>CEO Control Center · Version ${VERSION}</small>
 </header>
-
 <main>
 <section id="login" class="card">
 <h2>Login CEO</h2>
@@ -600,7 +617,7 @@ button:disabled{opacity:.5}
 
 <section id="app" class="hidden">
 <div class="card">
-<strong>Dashboard CEO</strong>
+<b>Dashboard CEO</b>
 <button class="secondary" onclick="loadDashboard()">Refresh</button>
 <button class="danger" onclick="logout()">Logout</button>
 <div id="message"></div>
@@ -611,7 +628,10 @@ button:disabled{opacity:.5}
 <div class="card">
 <h3>Direktur AI</h3>
 <div id="directors"></div>
-<p class="tag">Catatan: saat ini pemrosesan tugas menggunakan Gemini API. Nama direktur lain merupakan struktur organisasi, bukan integrasi AI aktif.</p>
+<p class="tag">
+Catatan: saat ini hanya Gemini yang terintegrasi untuk pemrosesan tugas.
+Claude, DeepSeek, dan GPT masih berupa struktur organisasi.
+</p>
 </div>
 
 <div class="card">
@@ -622,8 +642,8 @@ button:disabled{opacity:.5}
 <div class="card">
 <h3>Buat Tugas Baru</h3>
 <input id="title" placeholder="Judul tugas">
-<textarea id="description" placeholder="Jelaskan tugas yang harus dikerjakan AI"></textarea>
-<label>Direktur penanggung jawab</label>
+<textarea id="description" placeholder="Deskripsi tugas"></textarea>
+<label>Direktur</label>
 <select id="director"></select>
 <label>Prioritas</label>
 <select id="priority">
@@ -647,7 +667,7 @@ button:disabled{opacity:.5}
 <div class="card">
 <h3>Keuangan</h3>
 <div id="finances"></div>
-<p class="tag">Data keuangan ditampilkan dari database. Belum terhubung ke rekening atau transaksi bank.</p>
+<p class="tag">Belum terhubung ke rekening atau transaksi bank.</p>
 </div>
 
 <div class="card">
@@ -670,9 +690,11 @@ async function api(url, options = {}) {
   });
 
   const data = await response.json();
+
   if (!response.ok && !data.message) {
     throw new Error("Permintaan gagal: " + response.status);
   }
+
   return data;
 }
 
@@ -680,8 +702,15 @@ function message(text) {
   el("message").textContent = text || "";
 }
 
+function safe(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => ({
+    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+  })[c]);
+}
+
 async function login() {
   el("loginMessage").textContent = "Memeriksa...";
+
   try {
     const data = await api("/api/login", {
       method: "POST",
@@ -689,9 +718,11 @@ async function login() {
     });
 
     if (!data.success) throw new Error(data.message);
+
     el("login").classList.add("hidden");
     el("app").classList.remove("hidden");
     await loadDashboard();
+
   } catch (error) {
     el("loginMessage").textContent = error.message;
   }
@@ -702,17 +733,11 @@ async function logout() {
   location.reload();
 }
 
-function safe(value) {
-  return String(value ?? "").replace(/[&<>"']/g, c => ({
-    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
-  })[c]);
-}
-
 async function loadDashboard() {
   try {
     const data = await api("/api/dashboard");
-
     const s = data.stats || {};
+
     const stats = [
       ["Total Tugas", s.total],
       ["Menunggu", s.pending],
@@ -762,10 +787,10 @@ async function loadDashboard() {
       }
 
       if (t.status === "processing") {
-        buttons = '<small>AI sedang memproses. Jika macet lebih dari 3 menit, muat ulang lalu coba jalankan lagi setelah status gagal.</small>';
+        buttons = "<small>Sedang diproses.</small>";
       }
 
-      return '<div class="item"><b>#' + t.id + ' ' +
+      return '<div class="item"><b>#' + t.id + " " +
         safe(t.title) + '</b><br><small>' +
         safe(t.director_name || "Belum ditentukan") +
         ' · Prioritas ' + safe(t.priority) +
@@ -780,19 +805,20 @@ async function loadDashboard() {
       safe(r.result) + '</div></div>'
     ).join("") || "<small>Belum ada hasil AI.</small>";
 
-    el("logs").innerHTML = data.logs.map(l =>
-      '<div class="item"><small>' + safe(l.created_at) +
-      ' · ' + safe(l.actor) + '</small><br>' +
-      safe(l.activity) + '</div>'
-    ).join("") || "<small>Belum ada aktivitas.</small>";
-
     el("finances").innerHTML = data.finances.map(f =>
       '<div class="item">' + safe(f.type) +
       ' · Rp ' + Number(f.amount).toLocaleString("id-ID") +
       '<br><small>' + safe(f.description) + '</small></div>'
     ).join("") || "<small>Belum ada catatan keuangan.</small>";
 
+    el("logs").innerHTML = data.logs.map(l =>
+      '<div class="item"><small>' + safe(l.created_at) +
+      ' · ' + safe(l.actor) + '</small><br>' +
+      safe(l.activity) + '</div>'
+    ).join("") || "<small>Belum ada aktivitas.</small>";
+
     message("Dashboard berhasil diperbarui.");
+
   } catch (error) {
     message(error.message);
   }
@@ -814,6 +840,7 @@ async function createTask() {
     el("title").value = "";
     el("description").value = "";
     await loadDashboard();
+
   } catch (error) {
     message(error.message);
   }
@@ -825,8 +852,10 @@ async function approve(id) {
       method: "POST",
       body: "{}"
     });
+
     message(data.message);
     await loadDashboard();
+
   } catch (error) {
     message(error.message);
   }
@@ -838,8 +867,10 @@ async function reject(id) {
       method: "POST",
       body: "{}"
     });
+
     message(data.message);
     await loadDashboard();
+
   } catch (error) {
     message(error.message);
   }
@@ -847,6 +878,7 @@ async function reject(id) {
 
 async function run(id) {
   message("AI sedang mengerjakan tugas. Mohon tunggu...");
+
   try {
     const data = await api("/api/tasks/" + id + "/run", {
       method: "POST",
@@ -854,11 +886,13 @@ async function run(id) {
     });
 
     if (!data.success) {
-      message(data.message + (data.error ? "\\n" + data.error : ""));
+      message(data.message + (data.error ? "\n" + data.error : ""));
     } else {
       message("Tugas selesai menggunakan " + data.model);
     }
+
     await loadDashboard();
+
   } catch (error) {
     message("Terjadi kesalahan: " + error.message);
     await loadDashboard();
@@ -868,6 +902,7 @@ async function run(id) {
 (async function start() {
   try {
     const session = await api("/api/session");
+
     if (session.authenticated) {
       el("login").classList.add("hidden");
       el("app").classList.remove("hidden");
@@ -887,20 +922,24 @@ export default {
 
     try {
       if (path === "/health" && method === "GET") {
-        let database = false;
+        await initialize(env.DB);
 
-        try {
-          await initialize(env.DB);
-          await env.DB.prepare("SELECT 1").first();
-          database = true;
-        } catch {}
+        const directorCount = await env.DB.prepare(
+          "SELECT COUNT(*) AS total FROM ai_directors"
+        ).first();
+
+        const departmentCount = await env.DB.prepare(
+          "SELECT COUNT(*) AS total FROM departments"
+        ).first();
 
         return json({
           company: COMPANY,
-          status: database && !!env.GEMINI_API_KEY ? "online" : "configuration_incomplete",
+          status: env.GEMINI_API_KEY ? "online" : "configuration_incomplete",
           version: VERSION,
-          database,
-          gemini_key: !!env.GEMINI_API_KEY
+          database: true,
+          gemini_key: !!env.GEMINI_API_KEY,
+          directors: directorCount.total,
+          departments: departmentCount.total
         });
       }
 
@@ -910,14 +949,14 @@ export default {
       }
 
       if (path === "/api/login" && method === "POST") {
-        const body = await request.json();
-
         if (!env.CEO_PASSWORD || !env.SESSION_SECRET) {
           return json({
             success: false,
             message: "CEO_PASSWORD atau SESSION_SECRET belum dikonfigurasi."
           }, 500);
         }
+
+        const body = await request.json();
 
         if (body.password !== env.CEO_PASSWORD) {
           return json({
@@ -928,34 +967,29 @@ export default {
 
         const token = await createSession(env.SESSION_SECRET);
 
-        return new Response(JSON.stringify({ success: true }), {
-          headers: {
-            "Content-Type": "application/json",
-            "Set-Cookie":
-              SESSION_COOKIE + "=" + token +
-              "; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=" +
-              SESSION_SECONDS
-          }
+        return json({ success: true }, 200, {
+          "Set-Cookie":
+            SESSION_COOKIE + "=" + token +
+            "; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=" +
+            SESSION_SECONDS
         });
       }
 
       if (path === "/api/logout" && method === "POST") {
-        return new Response(JSON.stringify({ success: true }), {
-          headers: {
-            "Content-Type": "application/json",
-            "Set-Cookie":
-              SESSION_COOKIE +
-              "=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
-          }
+        return json({ success: true }, 200, {
+          "Set-Cookie":
+            SESSION_COOKIE +
+            "=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
         });
       }
 
       if (path === "/api/session" && method === "GET") {
-        const authenticated = await requireCEO(request, env);
-        return json({ authenticated });
+        return json({
+          authenticated: await verifySession(request, env.SESSION_SECRET)
+        });
       }
 
-      if (!(await requireCEO(request, env))) {
+      if (!(await verifySession(request, env.SESSION_SECRET))) {
         return json({
           success: false,
           message: "Akses CEO ditolak. Silakan login."
@@ -972,11 +1006,13 @@ export default {
         return await createTask(request, env);
       }
 
-      const approveMatch = path.match(/^\/api\/tasks\/(\d+)\/(approve|reject)$/);
+      const approvalMatch = path.match(
+        /^\/api\/tasks\/(\d+)\/(approve|reject)$/
+      );
 
-      if (approveMatch && method === "POST") {
-        const id = Number(approveMatch[1]);
-        const decision = approveMatch[2] === "approve"
+      if (approvalMatch && method === "POST") {
+        const id = Number(approvalMatch[1]);
+        const decision = approvalMatch[2] === "approve"
           ? "approved"
           : "rejected";
 
