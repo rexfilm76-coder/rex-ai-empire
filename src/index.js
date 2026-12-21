@@ -1,5 +1,5 @@
 
-const VERSION = "3.2.0";
+const VERSION = "3.3.0";
 const COMPANY = "REX AI EMPIRE";
 const PRIMARY_MODEL = "gemini-3.8-flash";
 const FALLBACK_MODEL = "gemini-3.5-flash-lite";
@@ -39,7 +39,6 @@ function html(content) {
 }
 
 async function initialize(db) {
-  // Membuat tabel jika belum tersedia.
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS departments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,7 +102,6 @@ async function initialize(db) {
     )`)
   ]);
 
-  // Pastikan indeks unik tersedia sebelum memasukkan data awal.
   await db.batch([
     db.prepare(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_departments_name
@@ -115,7 +113,6 @@ async function initialize(db) {
     `)
   ]);
 
-  // Data awal hanya akan masuk satu kali untuk setiap nama.
   for (const [name, description] of DEPARTMENTS) {
     await db.prepare(`
       INSERT OR IGNORE INTO departments (name, description)
@@ -357,7 +354,8 @@ async function generateWithGemini(env, prompt) {
   try {
     return {
       result: await callGemini(env, PRIMARY_MODEL, prompt),
-      model: PRIMARY_MODEL
+      model: PRIMARY_MODEL,
+      provider: "Google Gemini"
     };
   } catch (error) {
     primaryError = error;
@@ -366,13 +364,80 @@ async function generateWithGemini(env, prompt) {
   try {
     return {
       result: await callGemini(env, FALLBACK_MODEL, prompt),
-      model: FALLBACK_MODEL
+      model: FALLBACK_MODEL,
+      provider: "Google Gemini"
     };
   } catch (error) {
     throw new Error(
       "Model utama: " + primaryError.message +
       " | Model cadangan: " + error.message
     );
+  }
+}
+
+async function generateWithDeepSeek(env, prompt) {
+  if (!env.DEEPSEEK_API_KEY) {
+    throw new Error("DEEPSEEK_API_KEY belum dikonfigurasi di Cloudflare.");
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 25000);
+
+  try {
+    const response = await fetch("https://api.deepseek.com/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + env.DEEPSEEK_API_KEY
+      },
+      body: JSON.stringify({
+        model: "deepseek-chat",
+        messages: [
+          {
+            role: "system",
+            content:
+              "Kamu adalah Chief Technology Officer (CTO) REX AI EMPIRE. " +
+              "Jawab dalam bahasa Indonesia yang profesional, akurat, " +
+              "terstruktur, realistis, dan dapat ditindaklanjuti. " +
+              "Jangan mengarang fakta atau mengaku melakukan tindakan nyata."
+          },
+          { role: "user", content: prompt }
+        ],
+        temperature: 0.4,
+        max_tokens: 3000,
+        stream: false
+      }),
+      signal: controller.signal
+    });
+
+    const raw = await response.text();
+    let data;
+
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error("Respons API DeepSeek tidak dapat dibaca.");
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        data?.error?.message || "DeepSeek API error " + response.status
+      );
+    }
+
+    const result = data?.choices?.[0]?.message?.content?.trim();
+
+    if (!result) {
+      throw new Error("DeepSeek tidak memberikan hasil.");
+    }
+
+    return {
+      result,
+      model: "deepseek-chat",
+      provider: "DeepSeek"
+    };
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -510,7 +575,14 @@ async function runTask(env, id) {
     }, 409);
   }
 
-  await log(env.DB, `MULAI TUGAS #${id}: ${task.title}`, "Gemini");
+  const useDeepSeek = task.director_name === "DeepSeek";
+  const activeProvider = useDeepSeek ? "DeepSeek" : "Google Gemini";
+
+  await log(
+    env.DB,
+    `MULAI TUGAS #${id}: ${task.title}`,
+    activeProvider
+  );
 
   const prompt = `
 PERUSAHAAN: ${COMPANY}
@@ -533,12 +605,19 @@ Gunakan bahasa Indonesia yang profesional dan realistis.
 `;
 
   try {
-    const output = await generateWithGemini(env, prompt);
+    const output = useDeepSeek
+      ? await generateWithDeepSeek(env, prompt)
+      : await generateWithGemini(env, prompt);
 
     await env.DB.prepare(`
       INSERT INTO task_results (task_id, provider, model, result)
-      VALUES (?, 'Google Gemini', ?, ?)
-    `).bind(id, output.model, output.result).run();
+      VALUES (?, ?, ?, ?)
+    `).bind(
+      id,
+      output.provider || activeProvider,
+      output.model,
+      output.result
+    ).run();
 
     await env.DB.prepare(
       "UPDATE tasks SET status = 'completed' WHERE id = ?"
@@ -546,14 +625,15 @@ Gunakan bahasa Indonesia yang profesional dan realistis.
 
     await log(
       env.DB,
-      `TUGAS #${id} selesai menggunakan ${output.model}`,
-      "Gemini"
+      `TUGAS #${id} selesai menggunakan ${output.provider || activeProvider} (${output.model})`,
+      output.provider || activeProvider
     );
 
     return json({
       success: true,
       message: "Tugas berhasil diselesaikan.",
       model: output.model,
+      provider: output.provider || activeProvider,
       result: output.result
     });
 
@@ -564,7 +644,11 @@ Gunakan bahasa Indonesia yang profesional dan realistis.
       "UPDATE tasks SET status = 'failed' WHERE id = ?"
     ).bind(id).run();
 
-    await log(env.DB, `TUGAS #${id} gagal: ${message}`, "Gemini");
+    await log(
+      env.DB,
+      `TUGAS #${id} gagal: ${message}`,
+      activeProvider
+    );
 
     return json({
       success: false,
@@ -629,8 +713,8 @@ button{padding:11px 15px;border:0;border-radius:8px;background:#3578ef;color:whi
 <h3>Direktur AI</h3>
 <div id="directors"></div>
 <p class="tag">
-Catatan: saat ini hanya Gemini yang terintegrasi untuk pemrosesan tugas.
-Claude, DeepSeek, dan GPT masih berupa struktur organisasi.
+DeepSeek aktif untuk direktur Technology. Gemini menangani direktur lainnya.
+Claude dan GPT masih berupa struktur organisasi dan belum terhubung ke API.
 </p>
 </div>
 
@@ -704,7 +788,11 @@ function message(text) {
 
 function safe(value) {
   return String(value ?? "").replace(/[&<>"']/g, c => ({
-    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+    "&":"&amp;",
+    "<":"&lt;",
+    ">":"&gt;",
+    '"':"&quot;",
+    "'":"&#39;"
   })[c]);
 }
 
@@ -800,7 +888,8 @@ async function loadDashboard() {
 
     el("results").innerHTML = data.results.map(r =>
       '<div class="item"><b>' + safe(r.title) +
-      '</b><br><small>Model: ' + safe(r.model) +
+      '</b><br><small>Provider: ' + safe(r.provider) +
+      ' · Model: ' + safe(r.model) +
       '</small><div class="result">' +
       safe(r.result) + '</div></div>'
     ).join("") || "<small>Belum ada hasil AI.</small>";
@@ -888,7 +977,7 @@ async function run(id) {
     if (!data.success) {
       message(data.message + (data.error ? "\n" + data.error : ""));
     } else {
-      message("Tugas selesai menggunakan " + data.model);
+      message("Tugas selesai menggunakan " + data.provider + " / " + data.model);
     }
 
     await loadDashboard();
@@ -934,10 +1023,13 @@ export default {
 
         return json({
           company: COMPANY,
-          status: env.GEMINI_API_KEY ? "online" : "configuration_incomplete",
+          status: (env.GEMINI_API_KEY && env.DEEPSEEK_API_KEY)
+            ? "online"
+            : "configuration_incomplete",
           version: VERSION,
           database: true,
           gemini_key: !!env.GEMINI_API_KEY,
+          deepseek_key: !!env.DEEPSEEK_API_KEY,
           directors: directorCount.total,
           departments: departmentCount.total
         });
